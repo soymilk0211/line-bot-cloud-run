@@ -1,0 +1,7 @@
+offline demo (fictional data, no network)
+GET /healthz                 -> {'status': 'ok'}
+valid signature, text        -> HTTP 200 {'ok': True}
+valid signature, sticker     -> HTTP 200 {'ok': True}
+wrong signature              -> HTTP 401 {'detail': 'invalid signature'}
+missing signature            -> HTTP 401 {'detail': 'invalid signature'}
+valid signature, bad JSON    -> HTTP 400 {'detail': 'bad json'}
