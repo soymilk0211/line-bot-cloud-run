@@ -56,7 +56,10 @@ def reply(reply_token: str, message: dict) -> None:
     if os.getenv("LINE_REPLY_DISABLED") == "1":  # 測試/本機：不呼叫 LINE
         log.info("reply disabled: %s", message["text"])
         return
-    token = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
+    token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN")
+    if not token:
+        log.error("缺少 LINE_CHANNEL_ACCESS_TOKEN，無法回覆。請設定該環境變數（Secret Manager 或 .env）；本機測試可設 LINE_REPLY_DISABLED=1。")
+        return
     r = httpx.post(
         REPLY_URL,
         headers={"Authorization": f"Bearer {token}"},
@@ -76,20 +79,28 @@ def healthz():
 @app.post("/callback")
 async def callback(request: Request, x_line_signature: str | None = Header(default=None)):
     body = await request.body()
+    if not os.getenv("LINE_CHANNEL_SECRET"):
+        log.error("缺少 LINE_CHANNEL_SECRET，所有請求都會被拒絕。請設定該環境變數後重啟。")
     if not verify_signature(body, x_line_signature, os.getenv("LINE_CHANNEL_SECRET", "")):
         raise HTTPException(status_code=401, detail="invalid signature")
     try:
-        events = json.loads(body).get("events", [])
+        payload = json.loads(body)
     except ValueError:
         raise HTTPException(status_code=400, detail="bad json")
+    events = payload.get("events", []) if isinstance(payload, dict) else None
+    if not isinstance(events, list):
+        raise HTTPException(status_code=400, detail="bad payload")
     for ev in events:
-        msg = ev.get("message") or {}
+        if not isinstance(ev, dict):
+            continue
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
         # 只處理文字訊息；其他事件(貼圖、follow 等)忽略但仍回 200
         if ev.get("type") == "message" and msg.get("type") == "text" and ev.get("replyToken"):
             try:
                 # 同步的 httpx/AI 呼叫丟到 thread，避免卡住 event loop 讓其他請求逾時
-                uid = (ev.get("source") or {}).get("userId")
-                await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(msg.get("text", ""), uid)))
+                src = ev.get("source")
+                uid = src.get("userId") if isinstance(src, dict) else None
+                await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(str(msg.get("text", "")), uid)))
             except Exception:  # 單一事件失敗不應讓 LINE 重送整批
                 log.exception("handle event failed")
     return {"ok": True}

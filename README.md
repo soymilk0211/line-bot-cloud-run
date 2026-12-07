@@ -1,6 +1,6 @@
 # Cloud Run LINE webhook 範例
 
-這個 repo 示範如何替需要接收 LINE webhook 的小型服務建立可測試、可部署的 FastAPI 基礎。
+這個 repo 示範如何替需要接收 LINE webhook 的小型服務建立可測試的 FastAPI 基礎，並附 Cloud Run 部署腳本（部署腳本未實測）。
 
 ## Demo
 
@@ -29,7 +29,7 @@ valid signature, bad JSON    -> HTTP 400 {'detail': 'bad json'}
 - 只處理文字事件；其他事件安全忽略。
 - 中英雙語：認得中英文指令、依使用者語言回覆、看不懂時給雙語提示與快速回覆按鈕（見下方）。
 - `LINE_REPLY_DISABLED=1` 可在本機或測試時停用外部回覆。
-- 測試涵蓋簽章、健康檢查、事件篩選、例外處理、雙語與語言模型備援（61 個 pytest，為自行撰寫，全程 mock）。
+- 測試涵蓋簽章、健康檢查、事件篩選、例外處理、異常 payload、雙語與語言模型備援（72 個 pytest，為自行撰寫，全程 mock）。
 
 ## 雙語支援
 
@@ -58,14 +58,27 @@ Bot ：好的，之後用中文回覆你。             Sorry, I didn't catch th
 - 防護：輸入截斷（`LLM_MAX_INPUT_CHARS`）、請求逾時（`LLM_TIMEOUT`）、每人每分鐘限流（`LLM_RATE_PER_MIN`）、客人文字只當 JSON 資料送出、log 不記對話與金鑰。
 - 全部以假的 provider 測試；沒有打過任何真實模型端點。
 
-## 怎麼跑
+## 快速開始
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q
-LINE_CHANNEL_SECRET=local-secret LINE_REPLY_DISABLED=1 .venv/bin/python -m uvicorn app.main:app --port 8080
+.venv/bin/python -m pytest -q                      # 72 passed
+cp .env.example .env                               # 填入 LINE Developers 的值；只想本機試跑可把 LINE_REPLY_DISABLED 改成 1
+set -a; . ./.env; set +a                           # 載入 .env
+.venv/bin/python -m uvicorn app.main:app --port 8080
+curl localhost:8080/healthz                        # {"status":"ok"}
 ```
+
+測試環境：Python 3.13、FastAPI 0.165、httpx 0.29（2026-12-07 於全新 venv 實跑）。
+
+## 常見問題
+
+- **`/callback` 一直回 401**：簽章不符。確認 `LINE_CHANNEL_SECRET` 是該 Messaging API channel 的 secret，且已設定（沒設定時 log 會提示）。
+- **LINE 沒收到回覆、log 出現「缺少 LINE_CHANNEL_ACCESS_TOKEN」**：補上 channel access token；本機試跑可設 `LINE_REPLY_DISABLED=1`，回覆只印在 log。
+- **LINE Developers 按 Verify 失敗**：確認網址以 `/callback` 結尾且服務可從外網連到。
+- **回 400**：簽章正確但內容不是預期的 LINE webhook JSON（含 `events` 陣列的物件）。
+- **改了回覆文字沒變**：改的是 `app/locales/*.json`，需重啟服務。
 
 程式碼不含任何金鑰；正式環境請用 Secret Manager 或等效的祕密管理方式注入環境變數。
 
@@ -91,7 +104,8 @@ PROJECT_ID=你的專案 REGION=asia-east1 ./deploy.sh
 
 - Demo 與 pytest 都使用 mock／本機資料，沒有呼叫真實 LINE API。
 - Docker image、Cloud Run 部署、Secret Manager 掛載與費用未在本機驗證。
-- 尚未實作 webhook 重送去重、事件時間戳檢查、佇列或持久化儲存。
+- 回覆失敗（LINE API 非 200、逾時）只記 log、仍回 200：reply token 一次性且短時效，重送通常也無法補回覆；需要可靠投遞請改用 push 訊息＋佇列。
+- 尚未實作 webhook 重送去重（`webhookEventId`）、事件時間戳檢查、佇列或持久化儲存。
 - 目前只有「說明」「營業時間」兩個示範指令，產品需求需要自行擴充並加入對應測試。
 - 語言偏好存在記憶體，重啟或多實例會遺失；未讀取 LINE profile 的 language（需額外 API 呼叫）。
 - Quick Reply 的數量與字數上限、語言模型備援都未在真實 LINE／真實模型端點驗證，LINE 規格未查證，上線前請核對官方文件。
@@ -113,7 +127,7 @@ Run `python scripts/demo.py`. The demo uses fictional payload data only and neve
 
 ### Features
 
-It provides a health endpoint, HMAC-SHA256 signature verification, text-event filtering, an echo handler, and a switch to disable external replies during local runs. The 61 pytest tests are self-written and fully mocked. They cover signature handling, event filtering, health checks, handler failures, bilingual behavior, and the LLM fallback.
+It provides a health endpoint, HMAC-SHA256 signature verification, text-event filtering, an echo handler, and a switch to disable external replies during local runs. The 72 pytest tests are self-written and fully mocked. They cover signature handling, event filtering, health checks, handler failures, bilingual behavior, and the LLM fallback.
 
 ### Bilingual support
 
@@ -125,11 +139,11 @@ Set `LLM_FALLBACK_ENABLED=true` and your **own** OpenAI-compatible `LLM_BASE_URL
 
 ### Running and deployment
 
-Install development dependencies with `pip install -r requirements-dev.txt`, then run `pytest -q`. For local serving, set `LINE_CHANNEL_SECRET` and `LINE_REPLY_DISABLED=1` before starting Uvicorn. `deploy.sh` documents a Cloud Run source deployment; use `DRY_RUN=1` first and configure secrets (`LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`) and a dedicated service account in the customer project. These steps were not run or verified here. `HANDOVER.md` is a handover checklist template.
+Install development dependencies with `pip install -r requirements-dev.txt`, then run `pytest -q` (verified on a fresh venv: Python 3.13, FastAPI 0.165, httpx 0.29). For local serving, set `LINE_CHANNEL_SECRET` and `LINE_REPLY_DISABLED=1` before starting Uvicorn. `deploy.sh` documents a Cloud Run source deployment; use `DRY_RUN=1` first and configure secrets (`LINE_CHANNEL_SECRET`, `LINE_CHANNEL_ACCESS_TOKEN`) and a dedicated service account in the customer project. These steps were not run or verified here. `HANDOVER.md` is a handover checklist template.
 
 ### Limits and unverified items
 
-No real LINE API call, container build, Cloud Run deployment, or secret mount was verified here. Redelivery deduplication, timestamp checks, queues, and persistence are not implemented. Platform permissions, pricing, and policies are unverified; check the official documentation before going live.
+No real LINE API call, container build, Cloud Run deployment, or secret mount was verified here. Reply failures are logged only and the webhook still returns 200 (reply tokens are single-use). Redelivery deduplication, timestamp checks, queues, and persistence are not implemented. Platform permissions, pricing, and policies are unverified; check the official documentation before going live.
 
 ### License
 
