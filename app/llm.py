@@ -22,6 +22,16 @@ SYSTEM_PROMPT = (
     "Output nothing else."
 )
 _calls: dict[str, deque] = defaultdict(deque)
+_CALLS_MAX = 100_000
+_global: deque = deque()  # 全站每分鐘呼叫時間（費用保險絲）
+
+
+def _int_env(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, default))
+    except ValueError:
+        log.warning("%s 設定值不是整數，改用預設值 %s", name, default)
+        return default
 
 
 def enabled() -> bool:
@@ -29,14 +39,23 @@ def enabled() -> bool:
 
 
 def _allow(user_id: str) -> bool:
-    """每位使用者每分鐘最多 LLM_RATE_PER_MIN 次。"""
-    limit = int(os.getenv("LLM_RATE_PER_MIN", "5"))
-    now, q = time.monotonic(), _calls[user_id]
+    """每位使用者每分鐘最多 LLM_RATE_PER_MIN 次，全站每分鐘最多 LLM_GLOBAL_RATE_PER_MIN 次。"""
+    limit = _int_env("LLM_RATE_PER_MIN", 5)
+    global_limit = _int_env("LLM_GLOBAL_RATE_PER_MIN", 60)
+    now = time.monotonic()
+    while _global and now - _global[0] > 60:
+        _global.popleft()
+    if len(_global) >= global_limit:
+        return False
+    if user_id not in _calls and len(_calls) >= _CALLS_MAX:
+        _calls.pop(next(iter(_calls)))
+    q = _calls[user_id]
     while q and now - q[0] > 60:
         q.popleft()
     if len(q) >= limit:
         return False
     q.append(now)
+    _global.append(now)
     return True
 
 

@@ -29,7 +29,7 @@ valid signature, bad JSON    -> HTTP 400 {'detail': 'bad json'}
 - 只處理文字事件；其他事件安全忽略。
 - 中英雙語：認得中英文指令、依使用者語言回覆、看不懂時給雙語提示與快速回覆按鈕（見下方）。
 - `LINE_REPLY_DISABLED=1` 可在本機或測試時停用外部回覆。
-- 測試涵蓋簽章、健康檢查、事件篩選、例外處理、異常 payload、雙語與語言模型備援（72 個 pytest，為自行撰寫，全程 mock）。
+- 測試涵蓋簽章、健康檢查、事件篩選、例外處理、異常 payload、雙語與語言模型備援（112 個 pytest，為自行撰寫，全程 mock）。
 
 ## 雙語支援
 
@@ -63,7 +63,7 @@ Bot ：好的，之後用中文回覆你。             Sorry, I didn't catch th
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q                      # 72 passed
+.venv/bin/python -m pytest -q                      # 112 passed
 cp .env.example .env                               # 填入 LINE Developers 的值；只想本機試跑可把 LINE_REPLY_DISABLED 改成 1
 set -a; . ./.env; set +a                           # 載入 .env
 .venv/bin/python -m uvicorn app.main:app --port 8080
@@ -105,11 +105,27 @@ PROJECT_ID=你的專案 REGION=asia-east1 ./deploy.sh
 - Demo 與 pytest 都使用 mock／本機資料，沒有呼叫真實 LINE API。
 - Docker image、Cloud Run 部署、Secret Manager 掛載與費用未在本機驗證。
 - 回覆失敗（LINE API 非 200、逾時）只記 log、仍回 200：reply token 一次性且短時效，重送通常也無法補回覆；需要可靠投遞請改用 push 訊息＋佇列。
-- 尚未實作 webhook 重送去重（`webhookEventId`）、事件時間戳檢查、佇列或持久化儲存。
+- 重送去重（`webhookEventId`）只存在單一實例的記憶體；多實例、重啟後無效。尚未實作事件時間戳檢查、佇列或持久化儲存。
 - 目前只有「說明」「營業時間」兩個示範指令，產品需求需要自行擴充並加入對應測試。
 - 語言偏好存在記憶體，重啟或多實例會遺失；未讀取 LINE profile 的 language（需額外 API 呼叫）。
 - Quick Reply 的數量與字數上限、語言模型備援都未在真實 LINE／真實模型端點驗證，LINE 規格未查證，上線前請核對官方文件。
 - LINE 與雲端平台規則可能變動，未查證，上線前請核對。
+
+## 安全性
+
+已實作並有自動化測試（`tests/test_security_*.py`，本機 TestClient 與假模型）：
+
+- 簽章：缺少、空白、錯誤、超長、他人金鑰、內容被竄改、空 secret 皆回 401；先驗簽、再解析 JSON。
+- 請求大小：body 超過 1 MB（含沒有 `Content-Length` 的分塊傳輸）在驗簽前回 413；單次事件超過 100 個回 400；深層巢狀 JSON 回 400 而非 500。
+- 重送：相同 `webhookEventId` 只處理一次（單實例記憶體；處理失敗的事件不會被標記，可由 LINE 重送補處理）。
+- 資源上限：語言偏好與限流紀錄各上限 10 萬筆；語言模型備援除了每人限流，另有全站每分鐘上限 `LLM_GLOBAL_RATE_PER_MIN`（預設 60）。仍建議在 API 供應商端另設用量上限。
+- 語言模型備援：輸出必須是嚴格 JSON 白名單，其餘一律退回雙語提示；客人文字只當 JSON 資料送出；回覆文字只取自語言檔。
+- 資訊揭露：已關閉 `/docs`、`/redoc`、`/openapi.json`；錯誤回應與日誌不含 channel secret、access token、API 金鑰；本機測試模式的日誌以 `%r` 輸出，避免換行偽造。
+- 部署上傳範圍：`.gcloudignore` 改為白名單（只上傳 `app/`、`Dockerfile`、`requirements.txt`）。此設定未實際跑 `gcloud` 驗證，部署前請先用 `DRY_RUN=1` 並確認實際上傳的檔案清單。
+
+沒做或沒測：沒有第三方滲透測試；沒有打真實 LINE／模型服務，也沒有實際部署；`requirements.txt` 未鎖定版本與 hash、基底映像未固定 digest（正式交付建議鎖版本並啟用依賴更新通知）；多實例下的重送去重與全站限流需改用共用儲存；`--allow-unauthenticated` 是 LINE webhook 的必要條件，簽章驗證是唯一關卡，請妥善保管 channel secret。
+
+**Security (English).** Covered by automated tests (local TestClient and a fake LLM): signature rejection cases, a 1 MB body cap enforced before verification (including chunked uploads), event-count cap, deep-nesting JSON handled as 400, in-memory per-instance webhook-event dedup, bounded in-memory state, per-user and global LLM rate limits, strict-JSON allowlist for LLM output, docs endpoints disabled, no secrets in responses or logs. Not done: no third-party penetration test, no real LINE/LLM calls, no real deployment, dependencies not pinned or hashed, and the `.gcloudignore` allowlist was not verified with `gcloud`.
 
 ## 授權
 
@@ -143,7 +159,7 @@ Install development dependencies with `pip install -r requirements-dev.txt`, the
 
 ### Limits and unverified items
 
-No real LINE API call, container build, Cloud Run deployment, or secret mount was verified here. Reply failures are logged only and the webhook still returns 200 (reply tokens are single-use). Redelivery deduplication, timestamp checks, queues, and persistence are not implemented. Platform permissions, pricing, and policies are unverified; check the official documentation before going live.
+No real LINE API call, container build, Cloud Run deployment, or secret mount was verified here. Reply failures are logged only and the webhook still returns 200 (reply tokens are single-use). Redelivery deduplication is in-memory per instance only; timestamp checks, queues, and persistence are not implemented. Platform permissions, pricing, and policies are unverified; check the official documentation before going live.
 
 ### License
 

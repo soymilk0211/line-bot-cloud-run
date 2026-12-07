@@ -1,7 +1,6 @@
-.venv
-.git
-.env
-.env.*
+*
+!app/
+!app/**
+!requirements.txt
+!Dockerfile
 __pycache__
-.pytest_cache
-tests

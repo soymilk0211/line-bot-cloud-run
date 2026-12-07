@@ -17,6 +17,7 @@ _LEAD = re.compile(r"^(?:please|pls|plz|請|麻煩)\s*", re.I)
 _locales = {c: json.loads((LOCALE_DIR / f"{c}.json").read_text("utf-8")) for c in LANGS}
 # 使用者偏好（記憶體；shortcut: 多實例/重啟會遺失，正式請改 Firestore/Redis）
 _prefs: dict[str, str] = {}
+_PREFS_MAX = 100_000
 
 
 def default_lang() -> str:
@@ -73,6 +74,8 @@ def resolve_lang(user_id: str | None, text: str, intent: str | None = None) -> s
     else:
         lang = detect_lang(text) or _prefs.get(user_id or "") or default_lang()
     if user_id:
+        if user_id not in _prefs and len(_prefs) >= _PREFS_MAX:
+            _prefs.pop(next(iter(_prefs)))  # 滿了就丟最舊的，避免記憶體無限成長
         _prefs[user_id] = lang
     return lang
 

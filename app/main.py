@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+from collections import OrderedDict
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -15,7 +16,13 @@ from app import i18n, llm
 log = logging.getLogger("linebot")
 REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 
-app = FastAPI()
+# 只有 /callback 與 /healthz；關閉自動產生的 /docs、/redoc、/openapi.json
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+MAX_BODY_BYTES = 1_000_000  # LINE webhook 通常遠小於此；驗簽前先限制，避免被灌記憶體
+MAX_EVENTS = 100  # 單次請求最多處理的事件數
+_seen: OrderedDict[str, None] = OrderedDict()  # 已處理的 webhookEventId（shortcut: 單實例記憶體，多實例請改共用儲存）
+_SEEN_MAX = 10_000
 
 
 def verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
@@ -54,7 +61,7 @@ def handle_text(text: str, user_id: str | None = None) -> dict:
 
 def reply(reply_token: str, message: dict) -> None:
     if os.getenv("LINE_REPLY_DISABLED") == "1":  # 測試/本機：不呼叫 LINE
-        log.info("reply disabled: %s", message["text"])
+        log.info("reply disabled: %r", message["text"])  # %r：避免換行偽造日誌
         return
     token = os.getenv("LINE_CHANNEL_ACCESS_TOKEN")
     if not token:
@@ -78,20 +85,34 @@ def healthz():
 
 @app.post("/callback")
 async def callback(request: Request, x_line_signature: str | None = Header(default=None)):
-    body = await request.body()
+    try:
+        if int(request.headers.get("content-length") or 0) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="payload too large")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad content-length")
+    body = b""
+    async for chunk in request.stream():  # 沒有 Content-Length（chunked）時也要限制
+        body += chunk
+        if len(body) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="payload too large")
     if not os.getenv("LINE_CHANNEL_SECRET"):
         log.error("缺少 LINE_CHANNEL_SECRET，所有請求都會被拒絕。請設定該環境變數後重啟。")
     if not verify_signature(body, x_line_signature, os.getenv("LINE_CHANNEL_SECRET", "")):
         raise HTTPException(status_code=401, detail="invalid signature")
     try:
         payload = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):  # 深層巢狀 JSON 會丟 RecursionError
         raise HTTPException(status_code=400, detail="bad json")
     events = payload.get("events", []) if isinstance(payload, dict) else None
     if not isinstance(events, list):
         raise HTTPException(status_code=400, detail="bad payload")
+    if len(events) > MAX_EVENTS:
+        raise HTTPException(status_code=400, detail="too many events")
     for ev in events:
         if not isinstance(ev, dict):
+            continue
+        eid = ev.get("webhookEventId")
+        if isinstance(eid, str) and eid in _seen:  # LINE 重送同一事件：不重複處理
             continue
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
         # 只處理文字訊息；其他事件(貼圖、follow 等)忽略但仍回 200
@@ -101,6 +122,10 @@ async def callback(request: Request, x_line_signature: str | None = Header(defau
                 src = ev.get("source")
                 uid = src.get("userId") if isinstance(src, dict) else None
                 await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(str(msg.get("text", "")), uid)))
+                if isinstance(eid, str):
+                    _seen[eid] = None
+                    if len(_seen) > _SEEN_MAX:
+                        _seen.popitem(last=False)
             except Exception:  # 單一事件失敗不應讓 LINE 重送整批
                 log.exception("handle event failed")
     return {"ok": True}
