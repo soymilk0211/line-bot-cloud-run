@@ -1,0 +1,34 @@
+{
+  "_name": "English",
+  "alias.help": [
+    "help",
+    "menu",
+    "commands"
+  ],
+  "alias.hours": [
+    "hours",
+    "opening hours",
+    "business hours",
+    "open hours"
+  ],
+  "alias.lang_en": [
+    "english",
+    "en",
+    "switch to english"
+  ],
+  "alias.lang_zh_TW": [
+    "chinese",
+    "zh",
+    "switch to chinese"
+  ],
+  "help": "Hi! Here's what I can do:\n- Opening hours\n- Switch language (English / 中文)\nTap a button below or just type.",
+  "hours": "We're open Mon–Fri, 9 AM–6 PM, and closed on weekends.",
+  "lang_set": "Sure, I'll reply in English from now on.",
+  "unknown": "Sorry, I didn't catch that. Try one of the buttons below.",
+  "btn.hours": "Hours",
+  "btn.help": "Help",
+  "btn.lang": "中文",
+  "cmd.hours": "hours",
+  "cmd.help": "help",
+  "cmd.lang": "中文"
+}

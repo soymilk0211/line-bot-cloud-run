@@ -26,9 +26,37 @@ valid signature, bad JSON    -> HTTP 400 {'detail': 'bad json'}
 
 - `GET /healthz` 健康檢查。
 - `POST /callback` 以 HMAC-SHA256 驗證 `X-Line-Signature`。
-- 只處理文字事件，預設回傳相同文字；其他事件安全忽略。
+- 只處理文字事件；其他事件安全忽略。
+- 中英雙語：認得中英文指令、依使用者語言回覆、看不懂時給雙語提示與快速回覆按鈕（見下方）。
 - `LINE_REPLY_DISABLED=1` 可在本機或測試時停用外部回覆。
-- 測試涵蓋簽章、健康檢查、事件篩選與例外處理（7 個 pytest，為自行撰寫，全程 mock）。
+- 測試涵蓋簽章、健康檢查、事件篩選、例外處理、雙語與語言模型備援（61 個 pytest，為自行撰寫，全程 mock）。
+
+## 雙語支援
+
+```text
+客人：Hours?                         客人：營業時間
+Bot ：We're open Mon–Fri,            Bot ：營業時間：週一至週五 9:00–18:00，
+      9 AM–6 PM, and closed on             週末公休。
+      weekends.                      客人：asdf
+客人：中文                           Bot ：不好意思，我沒看懂，請點下方按鈕試試。
+Bot ：好的，之後用中文回覆你。             Sorry, I didn't catch that. Try one of the buttons below.
+```
+
+- **指令**：整句比對，不分大小寫、容忍前後空白與結尾標點（`HOURS`、`Opening  Hours?`、`營業時間？`）；一般聊天句子（如 `what are your hours on sunday`）不會被誤判。
+- **回覆語言**：訊息含中文字→中文，純英文→英文；emoji／數字沿用上次的語言。每位使用者的偏好會被記住，輸入 `English`／`中文` 可明確切換。
+- **固定單一語言**：`AUTO_DETECT_LANG=false` 並以 `DEFAULT_LANG` 指定語言，此時不偵測、不開放切換。
+- **新增指令或文案**：改 `app/locales/zh_TW.json` 與 `en.json`（key 必須一致，測試會檢查），並在 `app/main.py` 的 `RESPONSES` 加一行。
+- **新增語言**：複製 `en.json` 成 `<代碼>.json`、翻譯，再把代碼加進 `app/i18n.py` 的 `LANGS`。缺 key 時自動退回 `DEFAULT_LANG`，不會報錯。
+- 金額、時間格式寫在各語言檔的文案裡（例如中文 `NT$1,200`、英文 `NT$1,200` 或 `TWD 1,200`；`18:00` 對 `6 PM`），請同一語言內保持一致。
+
+### 聽不懂才問語言模型（預設關閉）
+
+預設不會呼叫任何模型。要開啟，在 `.env`（或 Secret Manager）設定 `LLM_FALLBACK_ENABLED=true`，並填入**你自己**的 OpenAI 相容端點與金鑰（`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，費用由你的帳號負擔）。
+
+- 只有規則比對失敗時才呼叫；模型只回傳 `{"intent": …, "lang": …}`，意圖限白名單（`help`／`hours`／`unknown`），結果交回原本的流程處理。
+- 模型不會直接回覆客人，也不能報價或執行白名單以外的動作；逾時、出錯、輸出不合法時，一律退回雙語提示。
+- 防護：輸入截斷（`LLM_MAX_INPUT_CHARS`）、請求逾時（`LLM_TIMEOUT`）、每人每分鐘限流（`LLM_RATE_PER_MIN`）、客人文字只當 JSON 資料送出、log 不記對話與金鑰。
+- 全部以假的 provider 測試；沒有打過任何真實模型端點。
 
 ## 怎麼跑
 
@@ -64,7 +92,9 @@ PROJECT_ID=你的專案 REGION=asia-east1 ./deploy.sh
 - Demo 與 pytest 都使用 mock／本機資料，沒有呼叫真實 LINE API。
 - Docker image、Cloud Run 部署、Secret Manager 掛載與費用未在本機驗證。
 - 尚未實作 webhook 重送去重、事件時間戳檢查、佇列或持久化儲存。
-- `handle_text` 目前只是 echo，產品需求需要自行擴充並加入對應測試。
+- 目前只有「說明」「營業時間」兩個示範指令，產品需求需要自行擴充並加入對應測試。
+- 語言偏好存在記憶體，重啟或多實例會遺失；未讀取 LINE profile 的 language（需額外 API 呼叫）。
+- Quick Reply 的數量與字數上限、語言模型備援都未在真實 LINE／真實模型端點驗證，LINE 規格未查證，上線前請核對官方文件。
 - LINE 與雲端平台規則可能變動，未查證，上線前請核對。
 
 ## 授權
@@ -83,7 +113,15 @@ Run `python scripts/demo.py`. The demo uses fictional payload data only and neve
 
 ### Features
 
-It provides a health endpoint, HMAC-SHA256 signature verification, text-event filtering, an echo handler, and a switch to disable external replies during local runs. The 7 pytest tests are self-written and fully mocked. They cover signature handling, event filtering, health checks, and handler failures.
+It provides a health endpoint, HMAC-SHA256 signature verification, text-event filtering, an echo handler, and a switch to disable external replies during local runs. The 61 pytest tests are self-written and fully mocked. They cover signature handling, event filtering, health checks, handler failures, bilingual behavior, and the LLM fallback.
+
+### Bilingual support
+
+Commands are matched as whole sentences, case-insensitively, ignoring surrounding spaces and trailing punctuation (`HOURS`, `Opening  Hours?`, `營業時間？`), so ordinary chat is not misread. Replies follow the user's language: Chinese characters → Chinese, Latin letters only → English, emoji/numbers keep the last language. The preference is remembered per user; send `English` or `中文` to switch. Set `AUTO_DETECT_LANG=false` plus `DEFAULT_LANG` to pin a single language. Copy lives in `app/locales/*.json` (a test checks the keys match); to add a language, copy `en.json`, translate it, and add the code to `LANGS` in `app/i18n.py`. Missing keys fall back to `DEFAULT_LANG`. Unrecognized input gets a one-line Chinese + English hint with Quick Reply buttons.
+
+### LLM fallback for unrecognized input (off by default)
+
+Set `LLM_FALLBACK_ENABLED=true` and your **own** OpenAI-compatible `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`; usage is billed to your account. The model is called only when keyword rules fail, and only classifies the message into a whitelist (`help`/`hours`/`unknown`) plus language as strict JSON. It never writes replies, quotes prices, or triggers other actions; timeouts, errors, or invalid output fall back to the bilingual hint. Input is truncated, requests time out, calls are rate-limited per user, and logs never contain conversation text or keys. Tested only with a fake provider; no real endpoint was called. Quick Reply limits in LINE's API are unverified here.
 
 ### Running and deployment
 

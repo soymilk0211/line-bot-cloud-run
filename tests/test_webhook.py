@@ -34,7 +34,7 @@ def test_valid_signature_200_and_replies(monkeypatch):
     sent = []
     monkeypatch.setattr(main, "reply", lambda t, x: sent.append((t, x)))
     assert post(TEXT).status_code == 200
-    assert sent == [("tk", "hi")]
+    assert len(sent) == 1 and sent[0][0] == "tk" and "quickReply" in sent[0][1]
 
 
 def test_wrong_signature_rejected(monkeypatch):

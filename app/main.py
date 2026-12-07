@@ -10,6 +10,8 @@ import os
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 
+from app import i18n, llm
+
 log = logging.getLogger("linebot")
 REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 
@@ -25,21 +27,40 @@ def verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
 
 
 # ---- 可擴充的 handler 區塊：新增指令/功能改這裡 ----
-def handle_text(text: str) -> str:
-    """輸入使用者文字，回傳要回覆的文字。預設 echo。"""
-    # 範例：if text == "營業時間": return "週一至週五 9:00-18:00"
-    return text
+# 新增功能 3 步：① locales/*.json 加 alias.<意圖> 與回覆文案 ② 這裡的 RESPONSES 加一行
+# ③ llm.INTENTS 加進白名單（若要讓模型備援也能分類到它）
+RESPONSES = {"help": "help", "hours": "hours"}  # 意圖 → 語言檔 key
 
 
-def reply(reply_token: str, text: str) -> None:
+def handle_text(text: str, user_id: str | None = None) -> dict:
+    """輸入使用者文字，回傳要回覆的 LINE 訊息物件（含 Quick Reply）。"""
+    intent = i18n.match_intent(text)  # 先走規則
+    llm_lang = None
+    if intent is None and (guess := llm.classify(text, user_id)):  # 規則失敗才問模型
+        intent, llm_lang = guess
+    lang = i18n.resolve_lang(user_id, text, intent)
+    if llm_lang and i18n.detect_lang(text) is None and i18n.auto_detect_enabled():
+        lang = llm_lang
+    if intent and intent.startswith("lang_"):
+        key = "lang_set"
+    else:
+        key = RESPONSES.get(intent or "")
+    if key is None:  # 聽不懂（含模型回 unknown/失敗）：雙語提示，不顯示模型任何文字
+        body = f"{i18n.t('unknown', 'zh_TW')}\n{i18n.t('unknown', 'en')}"
+    else:
+        body = i18n.t(key, lang)
+    return {"type": "text", "text": body, "quickReply": i18n.quick_reply(lang)}
+
+
+def reply(reply_token: str, message: dict) -> None:
     if os.getenv("LINE_REPLY_DISABLED") == "1":  # 測試/本機：不呼叫 LINE
-        log.info("reply disabled: %s", text)
+        log.info("reply disabled: %s", message["text"])
         return
     token = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
     r = httpx.post(
         REPLY_URL,
         headers={"Authorization": f"Bearer {token}"},
-        json={"replyToken": reply_token, "messages": [{"type": "text", "text": text[:5000]}]},
+        json={"replyToken": reply_token, "messages": [{**message, "text": message["text"][:5000]}]},
         timeout=10,
     )
     if r.status_code != 200:
@@ -67,7 +88,8 @@ async def callback(request: Request, x_line_signature: str | None = Header(defau
         if ev.get("type") == "message" and msg.get("type") == "text" and ev.get("replyToken"):
             try:
                 # 同步的 httpx/AI 呼叫丟到 thread，避免卡住 event loop 讓其他請求逾時
-                await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(msg.get("text", ""))))
+                uid = (ev.get("source") or {}).get("userId")
+                await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(msg.get("text", ""), uid)))
             except Exception:  # 單一事件失敗不應讓 LINE 重送整批
                 log.exception("handle event failed")
     return {"ok": True}
