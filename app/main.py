@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import time
 from collections import OrderedDict
 
 import httpx
@@ -23,6 +24,16 @@ MAX_BODY_BYTES = 1_000_000  # LINE webhook 通常遠小於此；驗簽前先限�
 MAX_EVENTS = 100  # 單次請求最多處理的事件數
 _seen: OrderedDict[str, None] = OrderedDict()  # 已處理的 webhookEventId（shortcut: 單實例記憶體，多實例請改共用儲存）
 _SEEN_MAX = 10_000
+_ID_MAX = 64  # LINE 的 userId／事件 ID 都遠短於此；過長視為異常，不進記憶體表
+MAX_TEXT_CHARS = 500  # 單則文字處理上限（LINE 單則本身上限 5000 字），避免超長輸入吃 CPU
+
+
+def _max_event_age() -> int:
+    """事件時間戳容許的最大落差（秒）；0＝不檢查。非整數則用預設 600。"""
+    try:
+        return max(0, int(os.getenv("EVENT_MAX_AGE_SEC", "600")))
+    except ValueError:
+        return 600
 
 
 def verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
@@ -41,6 +52,7 @@ RESPONSES = {"help": "help", "hours": "hours"}  # 意圖 → 語言檔 key
 
 def handle_text(text: str, user_id: str | None = None) -> dict:
     """輸入使用者文字，回傳要回覆的 LINE 訊息物件（含 Quick Reply）。"""
+    text = text[:MAX_TEXT_CHARS]
     intent = i18n.match_intent(text)  # 先走規則
     llm_lang = None
     if intent is None and (guess := llm.classify(text, user_id)):  # 規則失敗才問模型
@@ -74,7 +86,7 @@ def reply(reply_token: str, message: dict) -> None:
         timeout=10,
     )
     if r.status_code != 200:
-        log.error("LINE reply failed: %s %s", r.status_code, r.text)
+        log.error("LINE reply failed: %s %s", r.status_code, r.text[:200])
 # ----------------------------------------------------
 
 
@@ -108,24 +120,33 @@ async def callback(request: Request, x_line_signature: str | None = Header(defau
         raise HTTPException(status_code=400, detail="bad payload")
     if len(events) > MAX_EVENTS:
         raise HTTPException(status_code=400, detail="too many events")
+    max_age = _max_event_age()
+    now_ms = time.time() * 1000
     for ev in events:
         if not isinstance(ev, dict):
             continue
+        ts = ev.get("timestamp")
+        if max_age and isinstance(ts, int) and not isinstance(ts, bool) and now_ms - ts > max_age * 1000:
+            log.warning("忽略過舊事件（超過 %s 秒），疑似重放", max_age)
+            continue
         eid = ev.get("webhookEventId")
-        if isinstance(eid, str) and eid in _seen:  # LINE 重送同一事件：不重複處理
+        eid = eid if isinstance(eid, str) and len(eid) <= _ID_MAX else None
+        if eid in _seen:  # LINE 重送同一事件：不重複處理
             continue
         msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
         # 只處理文字訊息；其他事件(貼圖、follow 等)忽略但仍回 200
         if ev.get("type") == "message" and msg.get("type") == "text" and ev.get("replyToken"):
+            if eid:  # 先標記「處理中」，並發的同一事件才不會全數通過；失敗再移除
+                _seen[eid] = None
+                if len(_seen) > _SEEN_MAX:
+                    _seen.popitem(last=False)
             try:
                 # 同步的 httpx/AI 呼叫丟到 thread，避免卡住 event loop 讓其他請求逾時
                 src = ev.get("source")
                 uid = src.get("userId") if isinstance(src, dict) else None
+                uid = uid if isinstance(uid, str) and len(uid) <= _ID_MAX else None
                 await asyncio.to_thread(lambda: reply(ev["replyToken"], handle_text(str(msg.get("text", "")), uid)))
-                if isinstance(eid, str):
-                    _seen[eid] = None
-                    if len(_seen) > _SEEN_MAX:
-                        _seen.popitem(last=False)
             except Exception:  # 單一事件失敗不應讓 LINE 重送整批
+                _seen.pop(eid, None)
                 log.exception("handle event failed")
     return {"ok": True}

@@ -51,7 +51,7 @@ Bot ：好的，之後用中文回覆你。             Sorry, I didn't catch th
 
 ### 聽不懂才問語言模型（預設關閉）
 
-預設不會呼叫任何模型。要開啟，在 `.env`（或 Secret Manager）設定 `LLM_FALLBACK_ENABLED=true`，並填入**你自己**的 OpenAI 相容端點與金鑰（`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，費用由你的帳號負擔）。
+預設不會呼叫任何模型。要開啟，在 `.env`（或 Secret Manager）設定 `LLM_FALLBACK_ENABLED=true`，並填入**你自己**的 OpenAI 相容端點與金鑰（`LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`，費用由你的帳號負擔）。`deploy.sh` 只掛載 LINE 的兩個密鑰；部署後要啟用備援，請先把 `LLM_API_KEY` 存進 Secret Manager，再用 `--set-secrets` 加進服務（此步驟未實測）。
 
 - 只有規則比對失敗時才呼叫；模型只回傳 `{"intent": …, "lang": …}`，意圖限白名單（`help`／`hours`／`unknown`），結果交回原本的流程處理。
 - 模型不會直接回覆客人，也不能報價或執行白名單以外的動作；逾時、出錯、輸出不合法時，一律退回雙語提示。
@@ -117,15 +117,16 @@ PROJECT_ID=你的專案 REGION=asia-east1 ./deploy.sh
 
 - 簽章：缺少、空白、錯誤、超長、他人金鑰、內容被竄改、空 secret 皆回 401；先驗簽、再解析 JSON。
 - 請求大小：body 超過 1 MB（含沒有 `Content-Length` 的分塊傳輸）在驗簽前回 413；單次事件超過 100 個回 400；深層巢狀 JSON 回 400 而非 500。
-- 重送：相同 `webhookEventId` 只處理一次（單實例記憶體；處理失敗的事件不會被標記，可由 LINE 重送補處理）。
+- 重送與重放：相同 `webhookEventId` 只處理一次（先標記再處理，並發的同一事件也只會處理一次；處理失敗會取消標記，可由 LINE 重送補處理）；事件 `timestamp` 比現在早超過 `EVENT_MAX_AGE_SEC`（預設 600 秒，0＝不檢查）會被忽略。去重表仍是單實例記憶體。
+- 輸入長度：單則文字只處理前 500 字；`userId`、事件 ID 超過 64 字元不進記憶體表；LINE 回傳錯誤時日誌只記前 200 字。
 - 資源上限：語言偏好與限流紀錄各上限 10 萬筆；語言模型備援除了每人限流，另有全站每分鐘上限 `LLM_GLOBAL_RATE_PER_MIN`（預設 60）。仍建議在 API 供應商端另設用量上限。
 - 語言模型備援：輸出必須是嚴格 JSON 白名單，其餘一律退回雙語提示；客人文字只當 JSON 資料送出；回覆文字只取自語言檔。
 - 資訊揭露：已關閉 `/docs`、`/redoc`、`/openapi.json`；錯誤回應與日誌不含 channel secret、access token、API 金鑰；本機測試模式的日誌以 `%r` 輸出，避免換行偽造。
 - 部署上傳範圍：`.gcloudignore` 改為白名單（只上傳 `app/`、`Dockerfile`、`requirements.txt`）。此設定未實際跑 `gcloud` 驗證，部署前請先用 `DRY_RUN=1` 並確認實際上傳的檔案清單。
 
-沒做或沒測：沒有第三方滲透測試；沒有打真實 LINE／模型服務，也沒有實際部署；`requirements.txt` 未鎖定版本與 hash、基底映像未固定 digest（正式交付建議鎖版本並啟用依賴更新通知）；多實例下的重送去重與全站限流需改用共用儲存；`--allow-unauthenticated` 是 LINE webhook 的必要條件，簽章驗證是唯一關卡，請妥善保管 channel secret。
+沒做或沒測：沒有應用層的慢速連線（slowloris）逾時，依賴 Cloud Run 前端逾時與並發設定（未實測）；沒有第三方滲透測試；沒有打真實 LINE／模型服務，也沒有實際部署；`requirements.txt` 未鎖定版本與 hash、基底映像未固定 digest（正式交付建議鎖版本並啟用依賴更新通知）；多實例下的重送去重與全站限流需改用共用儲存；`--allow-unauthenticated` 是 LINE webhook 的必要條件，簽章驗證是唯一關卡，請妥善保管 channel secret。
 
-**Security (English).** Covered by automated tests (local TestClient and a fake LLM): signature rejection cases, a 1 MB body cap enforced before verification (including chunked uploads), event-count cap, deep-nesting JSON handled as 400, in-memory per-instance webhook-event dedup, bounded in-memory state, per-user and global LLM rate limits, strict-JSON allowlist for LLM output, docs endpoints disabled, no secrets in responses or logs. Not done: no third-party penetration test, no real LINE/LLM calls, no real deployment, dependencies not pinned or hashed, and the `.gcloudignore` allowlist was not verified with `gcloud`.
+**Security (English).** Covered by automated tests (local TestClient and a fake LLM): signature rejection cases, a 1 MB body cap enforced before verification (including chunked uploads), event-count cap, stale-event window and mark-before-process dedup (also under concurrency), input-length caps, deep-nesting JSON handled as 400, in-memory per-instance webhook-event dedup, bounded in-memory state, per-user and global LLM rate limits, strict-JSON allowlist for LLM output, docs endpoints disabled, no secrets in responses or logs. Not done: no third-party penetration test, no real LINE/LLM calls, no real deployment, dependencies not pinned or hashed, and the `.gcloudignore` allowlist was not verified with `gcloud`.
 
 ## 授權
 
